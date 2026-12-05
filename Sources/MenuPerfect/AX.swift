@@ -22,11 +22,11 @@ enum AX {
     return CGRect(origin: p, size: s)
   }
 
-  /// 前台应用菜单（苹果、文件、编辑…）在主屏上的右边界，拿不到返回 nil。可能阻塞几十毫秒，只在后台线程调用
+  /// 前台应用菜单（苹果、文件、编辑…）的右边界（全局 AX 坐标），拿不到返回 nil。可能阻塞几十毫秒，只在后台线程调用。
+  /// 前台是自己时也返回 nil，由调用方按所在屏幕换算
   static func frontAppMenuRightEdge() -> CGFloat? {
-    guard trusted, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier else { return nil }
-    // 前台是自己（设置窗口）：MenuPerfect 没有应用菜单，菜单栏左侧只有苹果菜单
-    if pid == ProcessInfo.processInfo.processIdentifier { return 120 }  // 主屏原点恒为 (0,0)；本函数在后台线程调用，不碰 NSScreen
+    guard trusted, let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier,
+          pid != ProcessInfo.processInfo.processIdentifier else { return nil }
     let app = AXUIElementCreateApplication(pid)
     AXUIElementSetMessagingTimeout(app, 0.05)
     guard let bar: AXUIElement = attr(app, kAXMenuBarAttribute),
@@ -37,8 +37,15 @@ enum AX {
 }
 
 extension NSScreen {
-  /// 主屏（含菜单栏）
-  static var menuBarScreen: NSScreen? { NSScreen.screens.first }
+  /// 主屏：全局坐标原点所在的屏，AX 坐标换算以它为准。注意它不一定是当前显示状态栏项的屏，
+  /// 后者用 BarController.barScreen
+  static var primary: NSScreen? { NSScreen.screens.first }
+
+  /// 这块屏是否有菜单栏：「显示器具有单独空间」关闭时只有主屏有
+  var hasMenuBar: Bool { NSScreen.screensHaveSeparateSpaces || isPrimary }
+  /// 主屏判断按显示器编号比，不比对象（NSScreen 实例在屏幕变化后会重建）
+  var isPrimary: Bool { displayID == NSScreen.primary?.displayID }
+  var displayID: Int { (deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.intValue ?? 0 }
 
   /// 该屏菜单栏高度；菜单栏自动隐藏时退回 NSStatusBar 的厚度
   var menuBarHeight: CGFloat {
@@ -49,6 +56,6 @@ extension NSScreen {
 
 /// Cocoa 坐标（左下原点）转 AX 坐标（主屏左上原点）
 func toAX(_ r: CGRect) -> CGRect {
-  let h = NSScreen.menuBarScreen?.frame.height ?? 0
+  let h = NSScreen.primary?.frame.height ?? 0
   return CGRect(x: r.minX, y: h - r.maxY, width: r.width, height: r.height)
 }

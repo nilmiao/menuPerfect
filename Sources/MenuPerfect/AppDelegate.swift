@@ -97,7 +97,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       default:
         // move|<id>|hidden|visible|<beforeId 或 ->
         let parts = cmd.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-        if parts.count == 5, parts[0] == "drag" {
+        if parts.count == 4, parts[0] == "cmddrag", let x1 = Double(parts[1]), let x2 = Double(parts[2]), let y = Double(parts[3]) {
+          // cmddrag|x1|x2|y：按坐标 ⌘ 拖动菜单栏图标（夹缝修正验收：把图标放进推杆和箭头之间）
+          self.bar.suppressMonitors = true
+          DispatchQueue.global().async {
+            Arranger.cmdDrag(from: CGPoint(x: x1, y: y), to: CGPoint(x: x2, y: y))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+              self.bar.suppressMonitors = false
+              try? "cmd=\(cmd) done\n".write(toFile: "/tmp/menuperfect.out", atomically: true, encoding: .utf8)
+            }
+          }
+          return
+        } else if parts.count == 5, parts[0] == "drag" {
           // drag|x1|y1|x2|y2：普通拖动（设置窗口拖放验收），等拖完和刷新后回报
           let args = Array(parts)
           DispatchQueue.global().async {

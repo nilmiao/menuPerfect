@@ -19,12 +19,19 @@ final class BarController: NSObject {
   private var anchorRight: CGFloat?
   /// 收起后自检用的扫描器，只在 axQueue 上使用
   private let checkScanner = MenuBarScanner(observe: false)
-  private var verifiedKey: String?
-  private var anchorKey: String { "anchorRight.\(Int(NSScreen.menuBarScreen?.frame.width ?? 0))" }
+  /// 锚点按屏幕尺寸分别保存，存的是「距该屏右边缘的点数」，屏幕排列变了也不失效
+  private var anchorKey: String {
+    let f = barScreen?.frame ?? .zero
+    return "anchorInset.\(Int(f.width))x\(Int(f.height))"
+  }
+  /// 上次计算布局时用的屏幕，用来判断状态栏项是否换了屏
+  private var lastScreenID: String?
   private let arrow = NSImageView()
   private var hoverOwner: HoverOwner?
 
   private(set) var expanded = true
+  /// 每次展开/收起加一；延迟任务据此判断状态是否已经变过，变过就作废
+  private var gen = 0
   /// 排序等操作期间强制保持展开
   var pinnedOpen = false
   /// 自己合成鼠标事件（排序拖拽）期间忽略全局监听，避免把自己的拖拽当成用户点击
@@ -70,14 +77,21 @@ final class BarController: NSObject {
 
     let wsnc = NSWorkspace.shared.notificationCenter
     wsnc.addObserver(self, selector: #selector(refreshMenuRight), name: NSWorkspace.didActivateApplicationNotification, object: nil)
-    NotificationCenter.default.addObserver(self, selector: #selector(layoutChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    // 屏幕增减、分辨率或主屏变化；开启「显示器具有单独空间」时状态栏项还会跟着活跃屏换窗口所在屏
+    NotificationCenter.default.addObserver(self, selector: #selector(screenParamsChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+    if let w = chevron.button?.window {
+      NotificationCenter.default.addObserver(self, selector: #selector(screenMaybeChanged), name: NSWindow.didChangeScreenNotification, object: w)
+    }
+    wsnc.addObserver(self, selector: #selector(screenMaybeChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
 
     installMonitors()
     installTracking()
     applyPrefs()
-    // 先用上次保存的箭头右边界（按屏宽区分），再等展开态布局完成后重新记录，然后收起。
+    // 先用上次保存的箭头右边界（按屏幕尺寸区分），再等展开态布局完成后重新记录，然后收起。
     // 启动瞬间窗口尚未布局，立刻读会读不到（实测 anchor=nil，首次收起只有 160 点宽）
-    anchorRight = UserDefaults.standard.object(forKey: anchorKey) as? CGFloat
+    barScreenID = resolveBarScreenID()
+    loadAnchor()
+    lastScreenID = screenID
     refreshMenuRight()
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
       self.recordAnchor()
@@ -92,6 +106,8 @@ final class BarController: NSObject {
   func expand() {
     pendingCollapse = false
     expanded = true
+    gen += 1
+    let g = gen
     arrow.image = rightArrow
     // 箭头区从上千点宽缩回 22 点时，系统先按旧左边界缩放窗口、再用自带动画把它挪回右侧，
     // 箭头会从屏幕左边「飞」过来（连拍实测）。动画期间先藏起箭头，落定后再淡入
@@ -103,13 +119,23 @@ final class BarController: NSObject {
     chevron.length = expandedChevronLength
     let start = min(pusher.length, fullCover(), maxItemLength())
     animatePusher(from: start, to: 0) { [weak self] in
-      guard let self, self.expanded else { return }
+      guard let self, self.gen == g else { return }
       // 等系统那层位置动画基本落定（从展开开始约 0.5 秒）再让箭头淡入、记录锚点
       DispatchQueue.main.asyncAfter(deadline: .now() + max(0.15, 0.5 - self.animationDuration)) {
-        guard self.expanded else { return }
+        guard self.gen == g else { return }
         self.holdArrow = false
         self.revealArrow()
         self.recordAnchor()
+        // 再等系统追随动画完全停稳（约 0.6 秒）再扫夹缝，免得读到过渡位置
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+          // 期间又收起/展开过就作废：连续快速切换时不能把扫描堆起来（实测 1000 次切换后空闲期 CPU 涨到 10 秒/分钟）
+          guard self.gen == g else { return }
+          self.repairGap {
+            guard self.collapseAfterRepair else { return }
+            self.collapseAfterRepair = false
+            if self.expanded { self.collapse() }
+          }
+        }
       }
     }
   }
@@ -120,6 +146,7 @@ final class BarController: NSObject {
     autoCollapse?.cancel()
     animTimer?.invalidate(); animTimer = nil; animating = false
     expanded = false
+    gen += 1
     // 收起保持瞬时：宽屏上单靠推杆盖不满空白，做收起动画会出现「先滑一段再突然消失」
     applyCollapsedLengths()
     arrow.image = leftArrow
@@ -183,29 +210,172 @@ final class BarController: NSObject {
   private(set) var animMs: Double = 0
 
   private func recordAnchor() {
-    guard let w = chevron.button?.window, let sw = NSScreen.menuBarScreen?.frame.width else { return }
+    guard let w = chevron.button?.window, let s = barAX else { return }
     let r = toAX(w.frame).maxX
-    guard r > sw / 2 && r <= sw else { return }    // 只接受落在主屏右半边的合理值
-    if r != anchorRight { anchorRight = r; UserDefaults.standard.set(Double(r), forKey: anchorKey) }
+    guard r > s.midX && r <= s.maxX else { return }    // 只接受落在所在屏右半边的合理值
+    let d = UserDefaults.standard
+    if r != anchorRight || d.object(forKey: anchorKey) == nil {
+      anchorRight = r
+      d.set(Double(s.maxX - r), forKey: anchorKey)
+      d.removeObject(forKey: "anchorRight.\(Int(s.width))")   // 旧格式，迁移后删掉
+    }
   }
 
-  /// 收起后自检：后台扫一遍，箭头左侧若还残留第三方图标，就把箭头区加宽相应距离（最多两轮）。
-  /// 同一布局（屏宽、应用菜单位置、箭头位置）验证通过后不再重复
+  private func loadAnchor() {
+    guard let s = barAX else { anchorRight = nil; return }
+    let d = UserDefaults.standard
+    if let inset = d.object(forKey: anchorKey) as? Double {
+      anchorRight = s.maxX - inset
+    } else if barScreen?.isPrimary == true, let old = d.object(forKey: "anchorRight.\(Int(s.width))") as? Double {
+      anchorRight = old                                 // 旧版本按屏宽存的绝对值（只在主屏原点为 0 时成立）
+    } else {
+      anchorRight = nil
+    }
+  }
+
+  // MARK: 多屏
+  //
+  // 「显示器具有单独空间」关闭时只有主屏有菜单栏；开启时每块屏都有，状态栏项窗口跟着活跃的那块屏走。
+  // 宽度上限、锚点、点击空白展开的范围都按状态栏项当前所在的屏计算
+
+  /// 状态栏项所在屏的显示器编号。只在启动和换屏通知落定后解析（resolveBarScreenID），切换过程中一律用存下的值：
+  /// 收起瞬间箭头区先按旧左边界原地变宽，窗口会越出到右侧那块屏，这时读 window.screen 会拿到别的屏
+  /// （实测在右侧 1920 宽副屏上把推杆算成 920，推杆没被挤走而是被系统压窄，隐藏区末尾两个图标露出来）
+  private var barScreenID = 0
+  /// 状态栏项所在的屏
+  var barScreen: NSScreen? { NSScreen.screens.first { $0.displayID == barScreenID } ?? NSScreen.primary }
+  /// barScreen 的 AX 坐标范围
+  private var barAX: CGRect? { barScreen.map { toAX($0.frame) } }
+  private var screenID: String {
+    guard let s = barScreen else { return "-" }
+    return "\(s.displayID)|\(s.frame)"
+  }
+
+  /// 按箭头区窗口的左边界判断所在屏：变宽、变窄都以旧左边界为基准，过渡期间左边界始终留在正确的屏上
+  private func resolveBarScreenID() -> Int {
+    guard NSScreen.screensHaveSeparateSpaces, let f = chevron.button?.window?.frame, f.width > 0 else {
+      return NSScreen.primary?.displayID ?? 0
+    }
+    let p = NSPoint(x: f.minX + 1, y: f.midY)
+    return (NSScreen.screens.first { $0.frame.contains(p) } ?? NSScreen.primary)?.displayID ?? 0
+  }
+
+  /// 屏幕增减、分辨率、主屏变化：一定重算布局
+  @objc private func screenParamsChanged() { checkScreen(forceLayout: true) }
+
+  /// 状态栏项可能换了屏（只在开启单独空间时有意义）。收起瞬间箭头区窗口会短暂越出屏幕右边、被判到右侧那块屏，
+  /// 也会发这个通知；所以屏幕编号没变就什么都不做。不能顺手重算布局：重设宽度又让窗口挪动、再发通知，
+  /// 形成自激（实测切换 20 次收到 40 次通知，停手后还在增加，300 次切换后空闲期 CPU 持续约 60 秒）
+  @objc private func screenMaybeChanged() {
+    guard NSScreen.screensHaveSeparateSpaces else { return }
+    checkScreen(forceLayout: false)
+  }
+
+  private var screenCheckPending = false
+  private func checkScreen(forceLayout: Bool) {
+    screenEvents += 1
+    if forceLayout { screenForceLayout = true }
+    guard !screenCheckPending else { return }        // 合并 0.8 秒内的多次通知
+    screenCheckPending = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) {
+      self.screenCheckPending = false
+      let force = self.screenForceLayout
+      self.screenForceLayout = false
+      self.barScreenID = self.resolveBarScreenID()
+      let id = self.screenID
+      guard id != self.lastScreenID else { if force { self.layoutChanged() }; return }
+      NSLog("MenuPerfect: 状态栏所在屏变化 %@ -> %@", self.lastScreenID ?? "-", id)
+      self.lastScreenID = id
+      self.loadAnchor()
+      self.extraChevron = 0
+      self.refreshMenuRight()
+      if self.anchorRight == nil {
+        // 这块屏第一次用：箭头右边界在收起后也是稳定的（只是过渡期间不可信），落定后直接读
+        self.recordAnchor()
+      }
+      self.layoutChanged()
+    }
+  }
+
+  /// 收起后自检：后台扫一遍，箭头左侧若还残留第三方图标：
+  /// - 箭头区还能再宽，就加宽相应距离（最多两轮）；
+  /// - 已到单项上限仍有残留，多半是图标夹在推杆和箭头之间（见 repairGap），展开一次把它们挪到推杆左侧再收起。
+  /// 每次收起都查：用户随时可能 ⌘ 拖动或新开应用，把图标放进夹缝（实测同一布局只验一次会漏掉这种情况）。
+  /// 收起后 0.25 秒内又展开就作废，连续快速切换不会堆积扫描
   private func scheduleVerify(round: Int = 0) {
-    guard AX.trusted, round < 2, let anchor = anchorRight else { return }
-    let key = "\(NSScreen.menuBarScreen?.frame.width ?? 0)|\(saneMenuRight() ?? -1)|\(anchor)"
-    if round == 0 && key == verifiedKey { return }
+    guard AX.trusted, round < 3, let anchor = anchorRight, let s = barAX else { return }
+    let key = "\(screenID)|\(saneMenuRight() ?? -1)|\(anchor)"
     let chevronLeft = anchor - chevron.length - 16
-    axQueue.asyncAfter(deadline: .now() + 0.25) {
-      let left = self.checkScanner.scan(expanded: false).filter { !$0.isSystem && $0.frame.maxX <= chevronLeft + 1 }
+    let g = gen
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+      guard self.gen == g else { return }
+      self.axQueue.async {
+      let left = self.checkScanner.scan(expanded: false).filter {
+        !$0.isSystem && $0.frame.minX >= s.minX && $0.frame.maxX <= chevronLeft + 1
+      }
       DispatchQueue.main.async {
-        guard !self.expanded else { return }
-        if left.isEmpty { self.verifiedKey = key; return }
+        guard self.gen == g else { return }
+        if left.isEmpty { self.repairTriedKey = nil; return }
         let span = (left.map(\.frame.maxX).max() ?? 0) - (left.map(\.frame.minX).min() ?? 0)
+        let before = self.chevron.length
         self.extraChevron += span + 12
-        NSLog("MenuPerfect: 收起后残留 %d 个图标，箭头区加宽 %.0f", left.count, span + 12)
-        self.chevron.length = self.collapsedChevronLength()
-        self.scheduleVerify(round: round + 1)
+        let after = self.collapsedChevronLength()
+        if after > before + 1 && round < 2 {
+          NSLog("MenuPerfect: 收起后残留 %d 个图标，箭头区加宽 %.0f", left.count, after - before)
+          self.chevron.length = after
+          self.scheduleVerify(round: round + 1)
+        } else if self.repairTriedKey != key, self.canRearrange {
+          NSLog("MenuPerfect: 收起后残留 %d 个图标且箭头区已到上限，展开修正夹缝", left.count)
+          self.repairTriedKey = key; self.repairRuns += 1
+          self.collapseAfterRepair = true
+          self.expand()
+        }
+      }
+      }
+    }
+  }
+  /// 同一布局连续漏出时只自动修正一次，修不好也不反复展开收起；某次收起检查干净后清空，下次漏出再给一次机会
+  private var repairTriedKey: String?
+  private var collapseAfterRepair = false
+
+  // MARK: 夹缝修正
+  //
+  // 推杆展开时宽度为 0、看不见，用户 ⌘ 拖动或新启动的应用可能把图标放进推杆和箭头之间。
+  // 收起时系统只把推杆及其左侧的图标收进 «，夹缝里的图标会留在箭头左边；箭头区又受单项宽度上限约束，
+  // 宽屏上挡不住剩余空白（3840 点屏实测：推杆从 0 扫到 1880 都无效，把夹缝图标挪到推杆左侧后漏出数 2 → 0）。
+  // 修正方式和排序一样：合成 ⌘ 拖拽把它们挪到推杆左侧（即隐藏区末尾），需要辅助功能和发送事件权限
+
+  private var canRearrange: Bool { AX.trusted && CGPreflightPostEventAccess() }
+  private var repairing = false
+  /// 调试用：收起自检触发的修正次数、实际挪走的图标数
+  private var repairRuns = 0, repairMoves = 0
+  private var screenEvents = 0
+  private var screenForceLayout = false
+
+  /// 展开落定后调用：夹缝里有图标就逐个挪走，全部处理完调用 completion
+  private func repairGap(round: Int = 0, completion: @escaping () -> Void) {
+    if round == 0 && repairing { completion(); return }   // 上一轮还在挪，交给它
+    guard expanded, !animating, !pinnedOpen, round < 6, canRearrange,
+          NSEvent.pressedMouseButtons == 0 else { repairing = false; completion(); return }
+    repairing = true
+    let g = gen
+    axQueue.async {
+      let items = self.checkScanner.scan(expanded: true)
+      DispatchQueue.main.async {
+        guard self.gen == g, self.expanded, let p = self.hiddenBoundaryAX, let c = self.chevronAX else {
+          self.repairing = false; completion(); return
+        }
+        // 推杆、箭头窗口两侧各有约 8 点边距；以推杆中线和箭头按钮左边为界
+        let gap = items.filter { !$0.isSystem && $0.frame.midX > p.midX && $0.frame.midX < c.minX + 8 }
+          .sorted { $0.frame.minX < $1.frame.minX }
+        guard let first = gap.first else { self.repairing = false; completion(); return }
+        NSLog("MenuPerfect: 推杆和箭头之间夹着 %d 个图标（%@），挪到隐藏区末尾", gap.count, first.appName)
+        self.repairMoves += 1
+        let started = Arranger.move(first, to: .hidden, before: nil, items: items, bar: self) {
+          // 等系统重排落定再扫下一个
+          DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.repairGap(round: round + 1, completion: completion) }
+        }
+        if !started { self.repairing = false; completion() }
       }
     }
   }
@@ -220,8 +390,11 @@ final class BarController: NSObject {
   private var rightArrow: NSImage?
 
   @objc private func refreshMenuRight() {
+    // 前台是自己（设置窗口）：MenuPerfect 没有应用菜单，菜单栏左侧只有苹果菜单
+    let selfFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+    let selfRight = (barAX?.minX ?? 0) + 120
     axQueue.async {
-      let v = AX.frontAppMenuRightEdge()
+      let v = selfFront ? selfRight : AX.frontAppMenuRightEdge()
       DispatchQueue.main.async {
         guard v != self.menuRight else { return }
         self.menuRight = v
@@ -240,24 +413,25 @@ final class BarController: NSObject {
   }
 
   /// 应用菜单右边界的合理性检查：缓存可能来自启动瞬间的异常读数（实测出现过把箭头区压到最小的值），
-  /// 超出主屏左半边就当作没读到
+  /// 不在状态栏所在屏的左半边就当作没读到（开启单独空间时，前台应用的菜单也可能在别的屏上）
   private func saneMenuRight() -> CGFloat? {
-    guard let m = menuRight, let sw = NSScreen.menuBarScreen?.frame.width, m > 0, m < sw / 2 else { return nil }
+    guard let m = menuRight, let s = barAX, m > s.minX, m < s.midX else { return nil }
     return m
   }
 
   /// 调试用
   var menuRightDebug: String {
     (menuRight.map { String(format: "%.0f", $0) } ?? "nil")
-      + String(format: " anchor=%@ chevLen=%.0f pushLen=%.0f extra=%.0f", anchorRight.map { String(format: "%.0f", $0) } ?? "nil",
-               chevron.length, pusher.length, extraChevron)
+      + String(format: " anchor=%@ chevLen=%.0f pushLen=%.0f extra=%.0f repairRuns=%d repairMoves=%d screenEvents=%d", anchorRight.map { String(format: "%.0f", $0) } ?? "nil",
+               chevron.length, pusher.length, extraChevron, repairRuns, repairMoves, screenEvents)
+      + " separate=\(NSScreen.screensHaveSeparateSpaces) barScreen=\(barScreen?.frame ?? .zero) winScreen=\(chevron.button?.window?.screen?.frame ?? .zero)"
   }
 
   private func pusherLength() -> CGFloat { maxItemLength() }
 
-  /// 单个状态栏项的安全最大宽度（实测上限约为屏宽一半）
+  /// 单个状态栏项的安全最大宽度（实测上限约为所在屏宽的一半）
   private func maxItemLength() -> CGFloat {
-    let w = NSScreen.menuBarScreen?.frame.width ?? 1440
+    let w = barScreen?.frame.width ?? 1440
     return floor(w / 2 - 40)
   }
 
@@ -333,7 +507,7 @@ final class BarController: NSObject {
     let inBar = Self.isInMenuBar(p)
     if expanded {
       if inBar { scheduleAutoCollapse() } else if !pinnedOpen { pendingCollapse = true }
-    } else if inBar, let screen = NSScreen.menuBarScreen, screen.frame.contains(NSPoint(x: p.x, y: p.y - 1)) {
+    } else if inBar, let screen = barScreen, screen.frame.contains(NSPoint(x: p.x, y: p.y - 1)) {
       // 收起状态下点到应用菜单和箭头区之间的空白也展开
       guard let w = chevron.button?.window, let menuRight = saneMenuRight() else { return }
       // 系统 « 按钮紧贴在箭头区左侧，留给它自己的溢出面板，不抢
@@ -342,7 +516,8 @@ final class BarController: NSObject {
   }
 
   static func isInMenuBar(_ p: NSPoint) -> Bool {
-    for s in NSScreen.screens where p.x >= s.frame.minX && p.x <= s.frame.maxX {
+    // 没有菜单栏的副屏（单独空间关闭时）顶部不算菜单栏，点那里照常收起
+    for s in NSScreen.screens where s.hasMenuBar && p.x >= s.frame.minX && p.x <= s.frame.maxX {
       if p.y >= s.frame.maxY - s.menuBarHeight && p.y <= s.frame.maxY { return true }
     }
     return false
