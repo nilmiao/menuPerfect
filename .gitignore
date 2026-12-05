@@ -1,0 +1,13 @@
+.DS_Store
+.build/
+build/
+# 开发期的探针 app、调试产物，不入库
+backups/
+*.app
+# 本地签名证书、密钥一律不入库
+*.p12
+*.pem
+*.key
+.env
+# 本地接力笔记，不上传
+HANDOFF.md
