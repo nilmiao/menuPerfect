@@ -10,4 +10,4 @@ backups/
 *.key
 .env
 # 本地接力笔记，不上传
-HANDOFF.md
+session-handoff.md
