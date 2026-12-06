@@ -91,6 +91,7 @@ final class BarController: NSObject {
     // 启动瞬间窗口尚未布局，立刻读会读不到（实测 anchor=nil，首次收起只有 160 点宽）
     barScreenID = resolveBarScreenID()
     loadAnchor()
+    loadNotchTrim()
     lastScreenID = screenID
     refreshMenuRight()
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
@@ -159,6 +160,7 @@ final class BarController: NSObject {
       self.revealArrow()
     }
     scheduleVerify()
+    scheduleNotchFit()
   }
 
   // MARK: 展开动画
@@ -173,8 +175,8 @@ final class BarController: NSObject {
 
   /// 刚好让隐藏区全部被收走所需的遮挡宽度（再宽也没有视觉变化，只会造成动画空等）
   private func fullCover() -> CGFloat {
-    guard let anchor = anchorRight, let menuRight = saneMenuRight() else { return maxItemLength() }
-    return max(0, anchor - menuRight - expandedChevronLength)
+    guard let anchor = anchorRight, let left = itemsLeftBound() else { return maxItemLength() }
+    return max(0, anchor - left - expandedChevronLength)
   }
 
   /// easeOut（三次）：图标很快出现、接近落位时放缓停稳，给出缓冲，减少落位瞬间误点
@@ -287,6 +289,7 @@ final class BarController: NSObject {
       NSLog("MenuPerfect: 状态栏所在屏变化 %@ -> %@", self.lastScreenID ?? "-", id)
       self.lastScreenID = id
       self.loadAnchor()
+      self.loadNotchTrim()
       self.extraChevron = 0
       self.refreshMenuRight()
       if self.anchorRight == nil {
@@ -389,13 +392,23 @@ final class BarController: NSObject {
   private var leftArrow: NSImage?
   private var rightArrow: NSImage?
 
-  @objc private func refreshMenuRight() {
+  @objc private func refreshMenuRight() { refreshMenuRightAttempt(0) }
+
+  private func refreshMenuRightAttempt(_ attempt: Int) {
     // 前台是自己（设置窗口）：MenuPerfect 没有应用菜单，菜单栏左侧只有苹果菜单
     let selfFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
     let selfRight = (barAX?.minX ?? 0) + 120
     axQueue.async {
       let v = selfFront ? selfRight : AX.frontAppMenuRightEdge()
       DispatchQueue.main.async {
+        // 读不到（前台应用忙，AX 超时）时不覆盖旧值，稍后重读：实测覆盖成空值后箭头区退回 160 点兜底宽度，
+        // 隐藏区挤不干净，系统还会冒出 « 按钮
+        if v == nil && AX.trusted {
+          if attempt < 3 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.refreshMenuRightAttempt(attempt + 1) }
+          }
+          return
+        }
         guard v != self.menuRight else { return }
         self.menuRight = v
         self.extraChevron = 0
@@ -407,9 +420,48 @@ final class BarController: NSObject {
   /// 收起时箭头区的宽度：尽量铺满应用菜单和常显区之间的空白，又不能宽到被系统移除
   private func collapsedChevronLength() -> CGFloat {
     let cap = maxItemLength() - 20
-    guard let anchor = anchorRight, let menuRight = saneMenuRight() else { return min(cap, 160 + extraChevron) }
-    let avail = anchor - menuRight - 48        // 留出系统 « 按钮和间距
-    return max(expandedChevronLength, min(avail * 0.9 + extraChevron, avail, cap))
+    guard let anchor = anchorRight, let left = itemsLeftBound() else { return min(cap, 160 + extraChevron) }
+    let avail = anchor - left - 48             // 留出系统 « 按钮和间距
+    // 应用菜单宽度会随前台应用变化，留 10% 余量；刘海位置固定，以刘海为界时直接铺满，
+    // 否则刘海和箭头之间剩的空隙（MacBook Pro 实测约 80 点）还能露出一个隐藏图标
+    let byNotch = notchRightAX().map { $0 >= left - 0.5 } ?? false
+    let want = byNotch ? avail - notchTrim : avail * 0.9 + extraChevron
+    return max(expandedChevronLength, min(want, avail, cap))
+  }
+
+  /// 状态栏项能摆放的区域的左边界（AX x）：应用菜单右边，和刘海右边（有刘海的屏），取更靠右的那个。
+  /// 有刘海时状态栏项只能放在刘海右侧，箭头区若按「应用菜单 → 箭头」整段算宽度，会宽过刘海右侧的空间，
+  /// 系统放不下就把它整个藏起来，箭头消失、隐藏区再也展开不了（MacBook Pro 16 寸实测：刘海 918~1138，
+  /// 箭头右边界 1676，刘海右侧只有约 538 点，按旧算法箭头区要 900 多点）
+  private func itemsLeftBound() -> CGFloat? {
+    [saneMenuRight(), notchRightAX()].compactMap { $0 }.max()
+  }
+  /// 刘海右边界（AX x），没有刘海返回 nil
+  private func notchRightAX() -> CGFloat? { barScreen?.auxiliaryTopRightArea.map { toAX($0).minX } }
+
+  /// 以刘海为界时箭头区要让出的额外宽度：刘海右侧除了箭头区还要容纳系统 « 按钮，所需余地因机型而异，
+  /// 实测铺满时箭头区会被系统挪到刘海左边（MacBook Pro 16 寸：留 32 点不够、留 81 点够但可能多露一个图标）。
+  /// 所以先按铺满设，收起落定后看箭头区窗口有没有被挤到刘海左边，被挤就缩 12 点再查，结果按屏幕尺寸记住。
+  /// 只读自己窗口的位置，不需要辅助功能授权
+  private var notchTrim: CGFloat = 0
+  private var notchTrimKey: String {
+    let f = barScreen?.frame ?? .zero
+    return "notchTrim.\(Int(f.width))x\(Int(f.height))"
+  }
+  private func loadNotchTrim() { notchTrim = CGFloat(UserDefaults.standard.double(forKey: notchTrimKey)) }
+
+  private func scheduleNotchFit(round: Int = 0) {
+    guard round < 12, let notch = notchRightAX(), let left = itemsLeftBound(), notch >= left - 0.5 else { return }
+    let g = gen
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) {   // 等系统位置动画落定
+      guard self.gen == g, !self.expanded, let c = self.chevronAX else { return }
+      guard c.minX < notch - 1 else { return }                  // 箭头区在刘海右侧，合适
+      self.notchTrim += 12
+      UserDefaults.standard.set(Double(self.notchTrim), forKey: self.notchTrimKey)
+      NSLog("MenuPerfect: 箭头区被挤到刘海左侧，让出 %.0f 点重试", self.notchTrim)
+      self.chevron.length = self.collapsedChevronLength()
+      self.scheduleNotchFit(round: round + 1)
+    }
   }
 
   /// 应用菜单右边界的合理性检查：缓存可能来自启动瞬间的异常读数（实测出现过把箭头区压到最小的值），
@@ -424,6 +476,7 @@ final class BarController: NSObject {
     (menuRight.map { String(format: "%.0f", $0) } ?? "nil")
       + String(format: " anchor=%@ chevLen=%.0f pushLen=%.0f extra=%.0f repairRuns=%d repairMoves=%d screenEvents=%d", anchorRight.map { String(format: "%.0f", $0) } ?? "nil",
                chevron.length, pusher.length, extraChevron, repairRuns, repairMoves, screenEvents)
+      + String(format: " notchTrim=%.0f", notchTrim) + " left=\(itemsLeftBound().map { String(format: "%.0f", $0) } ?? "nil") notch=\(barScreen?.auxiliaryTopRightArea.map { String(format: "%.0f", toAX($0).minX) } ?? "none")"
       + " separate=\(NSScreen.screensHaveSeparateSpaces) barScreen=\(barScreen?.frame ?? .zero) winScreen=\(chevron.button?.window?.screen?.frame ?? .zero)"
   }
 
@@ -439,6 +492,7 @@ final class BarController: NSObject {
     guard !expanded, !animating else { return }   // 动画中由动画结束时统一落定
     applyCollapsedLengths()
     scheduleVerify()
+    scheduleNotchFit()
   }
 
   private func applyCollapsedLengths() {

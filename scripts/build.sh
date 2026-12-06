@@ -4,7 +4,9 @@
 # 签名：优先用环境变量 MP_SIGN_IDENTITY 指定的证书，其次登录钥匙串里的 "MenuPerfect Local"（重编译后辅助功能授权不失效），都没有则 ad-hoc
 set -e
 cd "${0:a:h}/.."
-swift build -c release 2>&1 | grep -vE "^\[|^Building|^Compiling|^Write" || true
+# 编译失败必须中止：否则会拿上一次留下的旧二进制打包安装，看起来像装上了新版
+LOG=$(swift build -c release 2>&1) || { print -r -- "$LOG" | grep -E "error" | head -20; echo "编译失败，未安装"; exit 1; }
+print -r -- "$LOG" | grep -vE "^\[|^Building|^Compiling|^Write" || true
 BIN=$(swift build -c release --show-bin-path)/MenuPerfect
 [[ -x $BIN ]] || { echo "编译失败"; exit 1; }
 APP=build/MenuPerfect.app
@@ -42,6 +44,8 @@ echo "signed with: $SIGN"
 echo "built $APP ($(du -sh $APP | cut -f1))"
 if [[ "$1" == "--install" ]]; then
   pkill -x MenuPerfect || true
+  # 等旧进程真正退出再启动，否则 open 偶发 -600（MacBook Pro 上实测）
+  for i in {1..30}; do pgrep -x MenuPerfect >/dev/null || break; sleep 0.1; done
   rm -rf /Applications/MenuPerfect.app && cp -R $APP /Applications/
-  open /Applications/MenuPerfect.app && echo "installed & launched"
+  for i in 1 2 3; do open /Applications/MenuPerfect.app && { echo "installed & launched"; break; }; sleep 1; done
 fi
