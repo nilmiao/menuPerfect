@@ -368,13 +368,15 @@ final class BarController: NSObject {
         guard self.gen == g, self.expanded, let p = self.hiddenBoundaryAX, let c = self.chevronAX else {
           self.repairing = false; completion(); return
         }
-        // 推杆、箭头窗口两侧各有约 8 点边距；以推杆中线和箭头按钮左边为界
-        let gap = items.filter { !$0.isSystem && $0.frame.midX > p.midX && $0.frame.midX < c.minX + 8 }
+        // 推杆、箭头窗口两侧各有约 8 点边距；以推杆中线和箭头按钮左边为界。
+        // 系统图标也要挪：夹缝里的系统图标收起时放不下会被收进 «，系统随即亮出 « 按钮
+        // （MacBook Pro 刘海屏对照实测：夹缝里有一个控制中心图标时收起 5/5 出现 «，挪走后 0/5）
+        let gap = items.filter { $0.frame.midX > p.midX && $0.frame.midX < c.minX + 8 }
           .sorted { $0.frame.minX < $1.frame.minX }
         guard let first = gap.first else { self.repairing = false; completion(); return }
         NSLog("MenuPerfect: 推杆和箭头之间夹着 %d 个图标（%@），挪到隐藏区末尾", gap.count, first.appName)
         self.repairMoves += 1
-        let started = Arranger.move(first, to: .hidden, before: nil, items: items, bar: self) {
+        let started = Arranger.move(first, to: .hidden, before: nil, items: items, bar: self, allowSystem: true) {
           // 等系统重排落定再扫下一个
           DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { self.repairGap(round: round + 1, completion: completion) }
         }
@@ -481,6 +483,9 @@ final class BarController: NSObject {
   }
 
   private func pusherLength() -> CGFloat { maxItemLength() }
+
+  /// 临时调试：收起态下直接设定推杆和箭头区宽度（« 显隐扫描用）
+  func debugSetLengths(pusher p: CGFloat, chevron c: CGFloat) { gen += 1; pusher.length = p; chevron.length = c }
 
   /// 单个状态栏项的安全最大宽度（实测上限约为所在屏宽的一半）
   private func maxItemLength() -> CGFloat {

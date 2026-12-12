@@ -93,11 +93,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       case "settings": self.settings.show()
       case "scan":
         let items = self.scanner.scan(expanded: self.bar.expanded)
-        extra = " items=\(items.count)\n" + items.map { "\($0.id)\t\($0.appName)\t\($0.frame.minX)" }.joined(separator: "\n")
+        extra = " items=\(items.count)\n" + items.map { "\($0.id)\t\($0.appName)\t\($0.frame.minX)\t\($0.title)\t\($0.frame.width)" }.joined(separator: "\n")
       default:
         // move|<id>|hidden|visible|<beforeId 或 ->
         let parts = cmd.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-        if parts.count == 4, parts[0] == "cmddrag", let x1 = Double(parts[1]), let x2 = Double(parts[2]), let y = Double(parts[3]) {
+        if parts.count == 3, parts[0] == "len", let p = Double(parts[1]), let c = Double(parts[2]) {
+          // len|推杆|箭头区：收起态下直接设宽度，扫描 « 显隐规律用；下次收起/布局变化会恢复自动计算
+          self.bar.debugSetLengths(pusher: p, chevron: c)
+        } else if parts.count == 4, parts[0] == "cmddrag", let x1 = Double(parts[1]), let x2 = Double(parts[2]), let y = Double(parts[3]) {
           // cmddrag|x1|x2|y：按坐标 ⌘ 拖动菜单栏图标（夹缝修正验收：把图标放进推杆和箭头之间）
           self.bar.suppressMonitors = true
           DispatchQueue.global().async {

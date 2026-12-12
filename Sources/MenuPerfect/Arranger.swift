@@ -13,9 +13,11 @@ enum Arranger {
   /// 把 item 移到 section 中 target 之前；target 为 nil 表示放到该区末尾（最右）。返回是否执行了拖拽
   @discardableResult
   static func move(_ item: BarItem, to section: Section, before target: BarItem?,
-                   items: [BarItem], bar: BarController, completion: (() -> Void)? = nil) -> Bool {
-    // 护栏：收起时隐藏区图标不在菜单栏上，按坐标拖会拖到别的图标；系统图标不动
-    guard bar.expanded, !bar.animating, !item.isSystem, target?.isSystem != true,
+                   items: [BarItem], bar: BarController, allowSystem: Bool = false,
+                   completion: (() -> Void)? = nil) -> Bool {
+    // 护栏：收起时隐藏区图标不在菜单栏上，按坐标拖会拖到别的图标；系统图标默认不动，
+    // 只有夹缝修正（allowSystem）会把夹在推杆和箭头之间的系统图标挪到推杆左侧
+    guard bar.expanded, !bar.animating, allowSystem || !item.isSystem, target?.isSystem != true,
           let pusher = bar.hiddenBoundaryAX, let chevron = bar.chevronAX else { return false }
     let y = item.frame.midY
     let dropX: CGFloat
